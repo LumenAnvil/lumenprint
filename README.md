@@ -1,5 +1,7 @@
 # Lumenprint
 
+[![CI](https://github.com/LumenAnvil/lumenprint/actions/workflows/ci.yml/badge.svg)](https://github.com/LumenAnvil/lumenprint/actions/workflows/ci.yml)
+
 Scaffolding CLI for [Stellar](https://stellar.org)/[Soroban](https://developers.stellar.org/docs/build/smart-contracts)
 smart contracts. It generates a correct, documented, test-ready contract project
 from a template, so you start from something that already builds instead of
