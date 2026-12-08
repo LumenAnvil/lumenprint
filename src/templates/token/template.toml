@@ -1,2 +1,2 @@
-description = "A fungible-token skeleton: balances, transfer, mint and burn. A starting point, not an audited token."
+description = "A SEP-41 fungible token: balances, transfers, allowances, mint and burn. Standards-compliant, but unaudited."
 order = 30

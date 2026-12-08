@@ -1,20 +1,25 @@
 #![no_std]
-//! {% project_name %} — a fungible-token skeleton.
+//! {% project_name %} — a fungible token implementing the SEP-41 interface.
 //!
-//! # This is a starting point, not a finished token
+//! # A readable SEP-41 token — but still unaudited
 //!
-//! This contract has **not been audited** and does **not** implement the full
-//! [SEP-41 token interface](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0041.md)
-//! (`soroban_sdk::token::TokenInterface`). Notably it has no allowance or
-//! `transfer_from` support, which wallets, DEXes and most integrations expect.
-//! Deploying it as-is gives you a token nothing else knows how to talk to.
+//! This contract implements the full
+//! [SEP-41 token interface](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0041.md):
+//! `allowance`, `approve`, `balance`, `transfer`, `transfer_from`, `burn`,
+//! `burn_from`, `decimals`, `name` and `symbol`, plus admin-only `mint`. That is
+//! the surface wallets, DEXes and other integrations expect, so a token deployed
+//! from this template is one other software knows how to talk to.
 //!
-//! It exists to show how balances, authorization, supply accounting and events
-//! fit together in a contract you can read in one sitting. For a real token:
+//! It is written to be read in one sitting rather than to be deployed unchanged.
+//! **It has not been audited.** Before using it for anything that holds value:
 //!
 //! - wrapping an existing Stellar asset? Use the built-in Stellar Asset Contract
 //!   rather than writing one.
-//! - need a custom token? Implement `TokenInterface` in full, and get it audited.
+//! - shipping a custom token? Consider an audited library such as OpenZeppelin's
+//!   Stellar contracts, and get the result audited.
+//!
+//! It still omits policy choices a real token makes deliberately — freezing or
+//! clawback, a mutable admin, a cap on supply — so those stay yours to add.
 //!
 //! Build with `{% build_command %}`.
 
@@ -49,6 +54,31 @@ pub enum DataKey {
     TotalSupply,
     /// One holder's balance.
     Balance(Address),
+    /// One `(owner, spender)` pair's allowance.
+    Allowance(AllowanceKey),
+}
+
+/// Identifies one allowance: how much `spender` may move from `owner`.
+#[contracttype]
+#[derive(Clone)]
+pub struct AllowanceKey {
+    /// The account whose balance may be moved.
+    pub owner: Address,
+    /// The account permitted to move it.
+    pub spender: Address,
+}
+
+/// An allowance: an amount, and the last ledger on which it is valid.
+///
+/// Reading past `expiration_ledger` yields zero, so a stale approval cannot be
+/// spent even if its entry is still in storage.
+#[contracttype]
+#[derive(Clone)]
+pub struct AllowanceValue {
+    /// Remaining amount `spender` may move.
+    pub amount: i128,
+    /// Last ledger sequence on which the allowance is valid.
+    pub expiration_ledger: u32,
 }
 
 /// Descriptive metadata, mirroring the fields SEP-41 exposes.
@@ -96,6 +126,22 @@ pub struct Burn {
     pub amount: i128,
 }
 
+/// Emitted when an allowance is set or changed.
+///
+/// `data_format = "vec"` matches the Stellar Asset Contract's `approve` event,
+/// whose data is `[amount, expiration_ledger]`, so off-chain consumers decode
+/// both the same way.
+#[contractevent(data_format = "vec")]
+#[derive(Clone)]
+pub struct Approve {
+    #[topic]
+    pub owner: Address,
+    #[topic]
+    pub spender: Address,
+    pub amount: i128,
+    pub expiration_ledger: u32,
+}
+
 /// Errors this contract returns.
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -111,6 +157,12 @@ pub enum Error {
     InsufficientBalance = 3,
     /// The total supply would exceed `i128::MAX`.
     SupplyOverflow = 4,
+    /// The spender's allowance does not cover the amount requested.
+    InsufficientAllowance = 5,
+    /// `approve` was called with a non-zero amount but an `expiration_ledger`
+    /// already in the past, which would create an allowance that can never be
+    /// spent.
+    InvalidExpiration = 6,
 }
 
 #[contract]
@@ -168,6 +220,56 @@ impl {% contract_name %} {
         read_balance(&env, &id)
     }
 
+    /// How much `spender` may still move from `owner`'s balance.
+    ///
+    /// Returns zero once the approval's `expiration_ledger` has passed, so an
+    /// expired allowance reads as absent.
+    pub fn allowance(env: Env, owner: Address, spender: Address) -> i128 {
+        read_allowance(&env, &owner, &spender).amount
+    }
+
+    /// Let `spender` move up to `amount` of `owner`'s balance until
+    /// `expiration_ledger`, replacing any existing allowance for the pair.
+    ///
+    /// Requires authorization from `owner`. An `amount` of zero clears the
+    /// approval. A non-zero `amount` needs an `expiration_ledger` at or after the
+    /// current ledger — SEP-41 forbids approving an allowance that is already
+    /// expired.
+    pub fn approve(
+        env: Env,
+        owner: Address,
+        spender: Address,
+        amount: i128,
+        expiration_ledger: u32,
+    ) -> Result<(), Error> {
+        owner.require_auth();
+        check_amount(amount)?;
+
+        if amount > 0 && expiration_ledger < env.ledger().sequence() {
+            return Err(Error::InvalidExpiration);
+        }
+
+        write_allowance(
+            &env,
+            &owner,
+            &spender,
+            &AllowanceValue {
+                amount,
+                expiration_ledger,
+            },
+        );
+
+        Approve {
+            owner,
+            spender,
+            amount,
+            expiration_ledger,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
     /// Move `amount` from `from` to `to`.
     ///
     /// Requires authorization from `from` — the account losing value, which is
@@ -183,6 +285,52 @@ impl {% contract_name %} {
 
         // Debit before crediting. A self-transfer therefore nets to zero rather
         // than doubling the balance, because the credit re-reads the debited value.
+        write_balance(&env, &from, from_balance - amount);
+        let to_balance = read_balance(&env, &to);
+        write_balance(&env, &to, to_balance + amount);
+
+        Transfer { from, to, amount }.publish(&env);
+
+        Ok(())
+    }
+
+    /// Move `amount` from `from` to `to`, drawing on an allowance `from` granted
+    /// the caller.
+    ///
+    /// Requires authorization from `spender` — the account spending the
+    /// allowance — not from `from`. This is how a contract moves a user's tokens
+    /// after the user has approved it.
+    pub fn transfer_from(
+        env: Env,
+        spender: Address,
+        from: Address,
+        to: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
+        spender.require_auth();
+        check_amount(amount)?;
+
+        // Check the allowance and the balance before writing either, so a
+        // failure leaves no state changed — the same discipline `transfer` uses.
+        let allowance = read_allowance(&env, &from, &spender);
+        if allowance.amount < amount {
+            return Err(Error::InsufficientAllowance);
+        }
+        let from_balance = read_balance(&env, &from);
+        if from_balance < amount {
+            return Err(Error::InsufficientBalance);
+        }
+
+        write_allowance(
+            &env,
+            &from,
+            &spender,
+            &AllowanceValue {
+                amount: allowance.amount - amount,
+                expiration_ledger: allowance.expiration_ledger,
+            },
+        );
+
         write_balance(&env, &from, from_balance - amount);
         let to_balance = read_balance(&env, &to);
         write_balance(&env, &to, to_balance + amount);
@@ -229,6 +377,47 @@ impl {% contract_name %} {
         if balance < amount {
             return Err(Error::InsufficientBalance);
         }
+
+        write_balance(&env, &from, balance - amount);
+        write_supply(&env, read_supply(&env) - amount);
+
+        Burn { from, amount }.publish(&env);
+
+        Ok(())
+    }
+
+    /// Destroy `amount` of `from`'s tokens, drawing on an allowance `from`
+    /// granted the caller.
+    ///
+    /// Requires authorization from `spender`, not `from`: the companion to
+    /// [`transfer_from`](Self::transfer_from) for burning rather than moving.
+    pub fn burn_from(
+        env: Env,
+        spender: Address,
+        from: Address,
+        amount: i128,
+    ) -> Result<(), Error> {
+        spender.require_auth();
+        check_amount(amount)?;
+
+        let allowance = read_allowance(&env, &from, &spender);
+        if allowance.amount < amount {
+            return Err(Error::InsufficientAllowance);
+        }
+        let balance = read_balance(&env, &from);
+        if balance < amount {
+            return Err(Error::InsufficientBalance);
+        }
+
+        write_allowance(
+            &env,
+            &from,
+            &spender,
+            &AllowanceValue {
+                amount: allowance.amount - amount,
+                expiration_ledger: allowance.expiration_ledger,
+            },
+        );
 
         write_balance(&env, &from, balance - amount);
         write_supply(&env, read_supply(&env) - amount);
@@ -293,6 +482,50 @@ fn write_balance(env: &Env, addr: &Address, amount: i128) {
     env.storage()
         .persistent()
         .extend_ttl(&key, TTL_THRESHOLD, TTL_BUMP);
+}
+
+/// Read an allowance, returning zero once it has expired.
+///
+/// Allowances live in `temporary` storage: they are short-lived by nature, and
+/// the network reclaims the entry on its own once it lapses. The explicit
+/// `expiration_ledger` check means a lapsed allowance reads as zero even in the
+/// window before its entry is collected.
+fn read_allowance(env: &Env, owner: &Address, spender: &Address) -> AllowanceValue {
+    let key = DataKey::Allowance(AllowanceKey {
+        owner: owner.clone(),
+        spender: spender.clone(),
+    });
+
+    match env.storage().temporary().get::<_, AllowanceValue>(&key) {
+        Some(allowance) if allowance.expiration_ledger >= env.ledger().sequence() => allowance,
+        _ => AllowanceValue {
+            amount: 0,
+            expiration_ledger: 0,
+        },
+    }
+}
+
+/// Write an allowance, extending its entry's lifetime to cover its expiration.
+///
+/// The time-to-live is pushed out to `expiration_ledger` (capped at the network
+/// maximum) so the entry is not archived while the approval is still valid. A
+/// zero amount clears the approval and needs no extension.
+fn write_allowance(env: &Env, owner: &Address, spender: &Address, value: &AllowanceValue) {
+    let key = DataKey::Allowance(AllowanceKey {
+        owner: owner.clone(),
+        spender: spender.clone(),
+    });
+
+    env.storage().temporary().set(&key, value);
+
+    if value.amount > 0 {
+        let current = env.ledger().sequence();
+        let live_for = value
+            .expiration_ledger
+            .saturating_sub(current)
+            .min(env.storage().max_ttl());
+        env.storage().temporary().extend_ttl(&key, live_for, live_for);
+    }
 }
 
 mod test;
