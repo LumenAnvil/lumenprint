@@ -101,7 +101,7 @@ cargo install --path .
 $ lumenprint list
 minimal  A hello + counter contract. Start here: shows contract structure, instance storage, and tests.
 access   An owner/admin pattern: constructor-set admin, require_auth guards, and admin transfer.
-token    A fungible-token skeleton: balances, transfer, mint and burn. A starting point, not an audited token.
+token    A SEP-41 fungible token: balances, transfers, allowances, mint and burn. Standards-compliant, but unaudited.
 events   An events skeleton: publishing topic/data events, with tests that read them back. Shows how contracts talk to indexers.
 ```
 
@@ -162,16 +162,24 @@ succeed, so a test using it would still pass with the guard deleted.
 
 ### `token`
 
-A fungible-token skeleton: balances in persistent storage, transfers, admin-only
-minting, burning, supply accounting and events.
+A fungible token implementing the full
+[SEP-41 interface](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0041.md):
+balances in persistent storage, transfers, allowances (`approve` /
+`transfer_from` / `burn_from`) with expiring approvals in temporary storage,
+admin-only minting, burning, supply accounting and events — the surface wallets
+and DEXes expect.
 
-**It is a starting point, not a token you should deploy.** It has not been
-audited and does not implement the full
-[SEP-41 token interface](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0041.md)
-(`soroban_sdk::token::TokenInterface`) — no allowances, no `transfer_from` — so
-wallets and DEXes will not know how to use it. To wrap an existing Stellar asset,
-use the built-in [Stellar Asset Contract](https://developers.stellar.org/docs/tokens/stellar-asset-contract)
-instead. The generated README and the contract source both say so.
+**It is standards-compliant but unaudited, and still a starting point.** It has
+not been audited, and it leaves policy choices unmade on purpose: no freeze or
+clawback, a fixed admin, no supply cap. To wrap an existing Stellar asset, use
+the built-in [Stellar Asset Contract](https://developers.stellar.org/docs/tokens/stellar-asset-contract)
+instead; for a custom token headed to production, start from an audited library
+and get the result audited. The generated README and the contract source both
+say so.
+
+Like `access`, its tests use selective `env.mock_auths(...)` for the
+authorization cases — approving and `transfer_from` are checked against the
+right signer, not a blanket `mock_all_auths`.
 
 ### `events`
 

@@ -14,6 +14,18 @@ the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - An `events` template, demonstrating `#[contractevent]` structs and the
   publish/read pattern, with its own tests.
 
+### Changed
+
+- The `token` template now implements the full
+  [SEP-41 interface](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0041.md):
+  it adds `allowance`, `approve`, `transfer_from` and `burn_from`, with expiring
+  approvals held in temporary storage and an `Approve` event matching the
+  Stellar Asset Contract's `[amount, expiration_ledger]` data. Previously it
+  stopped at `transfer`/`mint`/`burn` and was explicitly not standards-compliant;
+  a generated token is now one wallets and DEXes know how to use. It remains
+  unaudited, and the new allowance paths are covered by ten added tests using
+  selective auth mocking.
+
 ### Fixed
 
 - CI: install `stellar-cli`'s system build dependencies
